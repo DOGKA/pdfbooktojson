@@ -22,3 +22,27 @@ create index if not exists book_pages_fts_idx on book_pages using gin (to_tsvect
 
 alter table books enable row level security;
 alter table book_pages enable row level security;
+
+create or replace function import_book(data jsonb) returns uuid
+language plpgsql as $$
+declare
+  new_id uuid;
+begin
+  insert into books (title, author, file_name, page_count)
+  values (
+    data->'book'->>'title',
+    data->'book'->>'author',
+    data->'book'->>'file_name',
+    (data->'book'->>'page_count')::int
+  )
+  returning id into new_id;
+
+  insert into book_pages (book_id, page_number, chapter, content, char_count)
+  select new_id, p.page_number, p.chapter, p.content, p.char_count
+  from jsonb_to_recordset(data->'pages')
+    as p(page_number int, chapter text, content text, char_count int);
+
+  return new_id;
+end $$;
+
+revoke execute on function import_book(jsonb) from public, anon, authenticated;
