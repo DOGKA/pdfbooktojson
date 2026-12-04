@@ -3,6 +3,7 @@ export type BookMeta = {
   author: string | null;
   file_name: string;
   page_count: number;
+  language: string | null;
 };
 
 export type BookPage = {

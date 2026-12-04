@@ -4,8 +4,11 @@ create table if not exists books (
   author      text,
   file_name   text not null,
   page_count  int  not null,
+  language    text,
   created_at  timestamptz not null default now()
 );
+
+alter table books add column if not exists language text;
 
 create table if not exists book_pages (
   id           bigint generated always as identity primary key,
@@ -17,6 +20,7 @@ create table if not exists book_pages (
   unique (book_id, page_number)
 );
 
+create index if not exists books_file_name_idx on books (file_name);
 create index if not exists book_pages_book_idx on book_pages (book_id, page_number);
 create index if not exists book_pages_fts_idx on book_pages using gin (to_tsvector('simple', content));
 
@@ -32,12 +36,13 @@ language plpgsql as $$
 declare
   new_id uuid;
 begin
-  insert into books (title, author, file_name, page_count)
+  insert into books (title, author, file_name, page_count, language)
   values (
     data->'book'->>'title',
     data->'book'->>'author',
     data->'book'->>'file_name',
-    (data->'book'->>'page_count')::int
+    (data->'book'->>'page_count')::int,
+    data->'book'->>'language'
   )
   returning id into new_id;
 
