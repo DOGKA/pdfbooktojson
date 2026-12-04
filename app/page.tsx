@@ -26,6 +26,13 @@ export default function Home() {
     setBusy(true);
     setResult(null);
     try {
+      if (file.name.toLowerCase().endsWith(".json")) {
+        const json = JSON.parse(await file.text()) as BookJson;
+        if (!json.book || !Array.isArray(json.pages)) throw new Error("Bu JSON bu sitenin formatında değil.");
+        setResult(json);
+        setStatus(`JSON yüklendi: ${json.pages.length} sayfa.`);
+        return;
+      }
       const json = await parsePdf(file, (d, t) => setStatus(`Okunuyor: ${d}/${t} sayfa`));
       setResult(json);
       download(json, "json");
@@ -81,7 +88,7 @@ export default function Home() {
 
       <input
         type="file"
-        accept="application/pdf"
+        accept="application/pdf,application/json,.json"
         disabled={busy}
         onChange={(e) => e.target.files?.[0] && handleFile(e.target.files[0])}
       />
