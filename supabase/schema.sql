@@ -23,6 +23,10 @@ create index if not exists book_pages_fts_idx on book_pages using gin (to_tsvect
 alter table books enable row level security;
 alter table book_pages enable row level security;
 
+grant usage on schema public to service_role;
+grant select, insert, update, delete on books, book_pages to service_role;
+grant usage, select on all sequences in schema public to service_role;
+
 create or replace function import_book(data jsonb) returns uuid
 language plpgsql as $$
 declare
