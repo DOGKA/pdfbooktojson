@@ -25,27 +25,26 @@ export default function Login() {
   }
 
   return (
-    <main style={{ maxWidth: 360, margin: "120px auto", padding: 24, background: "#fff", borderRadius: 12 }}>
-      <h1 style={{ marginTop: 0, fontSize: 22 }}>PDF → JSON → Supabase</h1>
-      <form onSubmit={submit} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-        <input
-          type="password"
-          autoFocus
-          autoComplete="current-password"
-          placeholder="Şifre"
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
-          style={{ padding: 10, borderRadius: 8, border: "1px solid #ccc" }}
-        />
-        <button
-          type="submit"
-          disabled={busy || !password}
-          style={{ padding: "10px 16px", border: 0, borderRadius: 8, background: "#111", color: "#fff", cursor: "pointer" }}
-        >
-          {busy ? "Kontrol ediliyor…" : "Giriş"}
-        </button>
-        {error && <p style={{ color: "#dc2626", margin: 0 }}>{error}</p>}
-      </form>
+    <main className="login">
+      <div className="card">
+        <div className="logo">PJ</div>
+        <h1>PDF → JSON → Supabase</h1>
+        <p>Devam etmek için şifreyi gir.</p>
+        <form onSubmit={submit}>
+          <input
+            type="password"
+            autoFocus
+            autoComplete="current-password"
+            placeholder="Şifre"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+          />
+          <button className="btn" type="submit" disabled={busy || !password}>
+            {busy ? "Kontrol ediliyor…" : "Giriş yap"}
+          </button>
+          {error && <div className="error">{error}</div>}
+        </form>
+      </div>
     </main>
   );
 }

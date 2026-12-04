@@ -10,7 +10,7 @@ import type { BookJson } from "@/lib/types";
 const BATCH_SIZE = 40;
 const MAX_FILES = 50;
 
-type Status = "waiting" | "parsing" | "ready" | "sending" | "sent" | "error";
+type Status = "waiting" | "parsing" | "ready" | "sending" | "sent" | "skipped" | "error";
 
 type Item = {
   id: string;
@@ -18,43 +18,32 @@ type Item = {
   language: LanguageCode;
   status: Status;
   progress: string;
+  pct: number;
+  inDb?: boolean;
   result?: BookJson;
   error?: string;
 };
 
 const STATUS_LABEL: Record<Status, string> = {
-  waiting: "Sırada",
-  parsing: "Çevriliyor",
-  ready: "Hazır",
-  sending: "Gönderiliyor",
+  waiting: "Bekliyor",
+  parsing: "JSON'a çevriliyor",
+  ready: "JSON hazır",
+  sending: "Supabase'e gönderiliyor",
   sent: "Supabase'de",
+  skipped: "Atlandı",
   error: "Hata",
 };
 
-const STATUS_COLOR: Record<Status, string> = {
-  waiting: "#888",
-  parsing: "#2563eb",
-  ready: "#16a34a",
-  sending: "#2563eb",
-  sent: "#15803d",
-  error: "#dc2626",
-};
-
-const btn: React.CSSProperties = {
-  padding: "10px 16px",
-  border: 0,
-  borderRadius: 8,
-  background: "#111",
-  color: "#fff",
-  cursor: "pointer",
-};
-
-const smallBtn: React.CSSProperties = { ...btn, padding: "4px 10px", fontSize: 12 };
+type Confirm = { title: string; resolve: (replace: boolean) => void };
 
 function progressText(p: ParseProgress) {
-  if (p.stage === "ocr") return `OCR: sayfa ${p.done}/${p.total}`;
-  if (p.stage === "repair") return "Kelimeler düzeltiliyor…";
-  return `${p.done}/${p.total} sayfa`;
+  if (p.stage === "ocr") return `OCR yapılıyor: sayfa ${p.done}/${p.total}`;
+  if (p.stage === "repair") return "Bozuk kelimeler düzeltiliyor…";
+  return `${p.done}/${p.total} sayfa okundu`;
+}
+
+function formatSize(bytes: number) {
+  return bytes > 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.ceil(bytes / 1024)} KB`;
 }
 
 function download(data: BookJson, format: "json" | "sql") {
@@ -83,45 +72,72 @@ export default function Home() {
   const [items, setItems] = useState<Item[]>([]);
   const [language, setLanguage] = useState<LanguageCode>("en");
   const [ocr, setOcr] = useState(true);
+  const [running, setRunning] = useState(false);
   const [sending, setSending] = useState(false);
+  const [drag, setDrag] = useState(false);
   const [notice, setNotice] = useState("");
+  const [confirm, setConfirm] = useState<Confirm | null>(null);
   const parsingRef = useRef(false);
   const itemsRef = useRef<Item[]>([]);
+  const inputRef = useRef<HTMLInputElement>(null);
   itemsRef.current = items;
 
   function update(id: string, patch: Partial<Item>) {
     setItems((prev) => prev.map((it) => (it.id === id ? { ...it, ...patch } : it)));
   }
 
+  function remove(id: string) {
+    setItems((prev) => prev.filter((it) => it.id !== id));
+  }
+
   function addFiles(list: FileList | null) {
     if (!list) return;
-    const room = MAX_FILES - itemsRef.current.length;
-    const files = Array.from(list).filter((f) => /\.(pdf|json)$/i.test(f.name));
-    if (files.length > room) setNotice(`En fazla ${MAX_FILES} dosya. İlk ${Math.max(room, 0)} tanesi eklendi.`);
-    else setNotice("");
-    const added: Item[] = files.slice(0, Math.max(room, 0)).map((file) => ({
+    const existing = new Set(itemsRef.current.map((i) => i.file.name));
+    const files = Array.from(list).filter((f) => /\.(pdf|json)$/i.test(f.name) && !existing.has(f.name));
+    const room = Math.max(MAX_FILES - itemsRef.current.length, 0);
+    setNotice(files.length > room ? `En fazla ${MAX_FILES} dosya seçilebilir, ilk ${room} tanesi eklendi.` : "");
+    const added: Item[] = files.slice(0, room).map((file) => ({
       id: crypto.randomUUID(),
       file,
       language,
       status: "waiting",
       progress: "",
+      pct: 0,
     }));
     setItems((prev) => [...prev, ...added]);
+
+    const pdfNames = added.filter((a) => /\.pdf$/i.test(a.file.name)).map((a) => a.file.name);
+    if (pdfNames.length) {
+      post({ action: "check", file_names: pdfNames })
+        .then(({ existing }: { existing: string[] }) => {
+          const found = new Set(existing);
+          setItems((prev) => prev.map((it) => (found.has(it.file.name) ? { ...it, inDb: true } : it)));
+        })
+        .catch(() => {});
+    }
+  }
+
+  function askReplace(title: string) {
+    return new Promise<boolean>((resolve) => setConfirm({ title, resolve }));
   }
 
   useEffect(() => {
-    if (parsingRef.current) return;
+    if (!running || parsingRef.current) return;
     const next = items.find((it) => it.status === "waiting");
-    if (!next) return;
+    if (!next) {
+      setRunning(false);
+      return;
+    }
     parsingRef.current = true;
-    update(next.id, { status: "parsing", progress: "Başlıyor…" });
+    update(next.id, { status: "parsing", progress: "Başlıyor…", pct: 0 });
 
     const job = next.file.name.toLowerCase().endsWith(".json")
       ? readJson(next.file, next.language)
       : parsePdf(next.file, {
           language: next.language,
           ocr,
-          onProgress: (p) => update(next.id, { progress: progressText(p) }),
+          onProgress: (p) =>
+            update(next.id, { progress: progressText(p), pct: p.stage === "repair" ? 99 : (p.done / p.total) * 98 }),
         });
 
     job
@@ -129,15 +145,17 @@ export default function Home() {
         update(next.id, {
           status: "ready",
           result,
-          progress: `${result.pages.length} sayfa metin` + (fixedWords ? `, ${fixedWords} bozuk kelime düzeltildi` : ""),
+          pct: 100,
+          progress:
+            `${result.pages.length} sayfa metin` + (fixedWords ? ` · ${fixedWords} bozuk kelime düzeltildi` : ""),
         })
       )
-      .catch((e) => update(next.id, { status: "error", error: e.message, progress: "" }))
+      .catch((e) => update(next.id, { status: "error", error: e.message, progress: "", pct: 0 }))
       .finally(() => {
         parsingRef.current = false;
         setItems((prev) => [...prev]);
       });
-  }, [items, ocr]);
+  }, [items, running, ocr]);
 
   async function post(body: unknown) {
     const res = await fetch("/api/import", {
@@ -159,16 +177,32 @@ export default function Home() {
     try {
       for (const it of itemsRef.current.filter((i) => i.status === "ready" && i.result)) {
         const { book, pages } = it.result!;
-        update(it.id, { status: "sending", progress: "Kitap kaydı…", error: undefined });
+        update(it.id, { status: "sending", progress: "Kitap kaydı oluşturuluyor…", error: undefined, pct: 0 });
         try {
-          const { id, existed } = await post({ action: "create_book", book });
+          let { id, existed } = await post({ action: "create_book", book });
+          let replaced = false;
+          if (existed) {
+            update(it.id, { progress: "Zaten Supabase'de, onay bekleniyor…" });
+            if (!(await askReplace(book.title))) {
+              update(it.id, { status: "skipped", progress: "Zaten Supabase'de, değiştirilmedi", pct: 0 });
+              continue;
+            }
+            ({ id } = await post({ action: "create_book", book, replace: true }));
+            replaced = true;
+          }
           for (let i = 0; i < pages.length; i += BATCH_SIZE) {
             await post({ action: "insert_pages", book_id: id, pages: pages.slice(i, i + BATCH_SIZE) });
-            update(it.id, { progress: `${Math.min(i + BATCH_SIZE, pages.length)}/${pages.length} sayfa gönderildi` });
+            const done = Math.min(i + BATCH_SIZE, pages.length);
+            update(it.id, { progress: `${done}/${pages.length} sayfa gönderildi`, pct: (done / pages.length) * 100 });
           }
-          update(it.id, { status: "sent", progress: existed ? "Zaten vardı, sayfalar güncellendi" : "Tamamlandı" });
+          update(it.id, {
+            status: "sent",
+            pct: 100,
+            inDb: true,
+            progress: replaced ? `Eski kayıt değiştirildi · ${pages.length} sayfa` : `${pages.length} sayfa kaydedildi`,
+          });
         } catch (e: any) {
-          update(it.id, { status: "error", error: e.message, progress: "" });
+          update(it.id, { status: "error", error: e.message, progress: "", pct: 0 });
           if (e.message === "Giriş gerekli") break;
         }
       }
@@ -177,77 +211,133 @@ export default function Home() {
     }
   }
 
-  const readyCount = items.filter((i) => i.status === "ready").length;
-  const parsingActive = items.some((i) => i.status === "waiting" || i.status === "parsing");
+  const count = (s: Status) => items.filter((i) => i.status === s).length;
+  const waiting = count("waiting");
+  const ready = count("ready");
+  const sent = count("sent");
+  const busy = running || sending;
+  const editable = (s: Status) => !busy && (s === "waiting" || s === "ready" || s === "error");
 
   return (
-    <main style={{ maxWidth: 980, margin: "40px auto", padding: 24, background: "#fff", borderRadius: 12 }}>
-      <h1 style={{ marginTop: 0 }}>PDF → JSON → Supabase</h1>
+    <main className="container">
+      <header className="header">
+        <div style={{ display: "flex", gap: 14, alignItems: "center" }}>
+          <div className="logo">PJ</div>
+          <div>
+            <h1>PDF → JSON → Supabase</h1>
+            <p>Kitapları seç, JSON'a çevir, tek tuşla Supabase'e gönder.</p>
+          </div>
+        </div>
+      </header>
 
-      <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap", marginBottom: 16 }}>
-        <label>
-          Dil:{" "}
-          <select value={language} onChange={(e) => setLanguage(e.target.value as LanguageCode)} style={{ padding: 6 }}>
-            {LANGUAGES.map((l) => (
-              <option key={l.code} value={l.code}>{l.label}</option>
-            ))}
-          </select>
-        </label>
-        <label>
-          <input type="checkbox" checked={ocr} onChange={(e) => setOcr(e.target.checked)} /> Taranmış sayfalara OCR
-        </label>
-        <input
-          type="file"
-          multiple
-          accept="application/pdf,application/json,.pdf,.json"
-          onChange={(e) => {
-            addFiles(e.target.files);
-            e.target.value = "";
+      <section className="card">
+        <div
+          className={`dropzone${drag ? " drag" : ""}`}
+          onClick={() => !busy && inputRef.current?.click()}
+          onDragOver={(e) => {
+            e.preventDefault();
+            setDrag(true);
           }}
-        />
-      </div>
-      <p style={{ color: "#666", fontSize: 13, marginTop: 0 }}>
-        En fazla {MAX_FILES} PDF/JSON. Seçilen dil, yeni eklenen dosyalara uygulanır. Dosyalar sırayla çevrilir.
-      </p>
-      {notice && <p style={{ color: "#b45309" }}>{notice}</p>}
+          onDragLeave={() => setDrag(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setDrag(false);
+            if (!busy) addFiles(e.dataTransfer.files);
+          }}
+        >
+          <div className="icon">📚</div>
+          <strong>PDF dosyalarını buraya sürükle ya da tıklayıp seç</strong>
+          <span>En fazla {MAX_FILES} dosya · Daha önce indirilmiş JSON dosyaları da eklenebilir</span>
+          <input
+            ref={inputRef}
+            type="file"
+            multiple
+            hidden
+            accept="application/pdf,application/json,.pdf,.json"
+            onChange={(e) => {
+              addFiles(e.target.files);
+              e.target.value = "";
+            }}
+          />
+        </div>
 
-      {items.length > 0 && (
-        <>
-          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", margin: "16px 0" }}>
-            <button style={btn} onClick={sendAll} disabled={sending || readyCount === 0}>
-              {sending ? "Gönderiliyor…" : `Hazır olanları Supabase'e gönder (${readyCount})`}
+        <div className="settings">
+          <label>
+            Kitap dili
+            <select value={language} disabled={busy} onChange={(e) => setLanguage(e.target.value as LanguageCode)}>
+              {LANGUAGES.map((l) => (
+                <option key={l.code} value={l.code}>{l.label}</option>
+              ))}
+            </select>
+          </label>
+          <label>
+            <input type="checkbox" checked={ocr} disabled={busy} onChange={(e) => setOcr(e.target.checked)} />
+            Taranmış (resim) sayfalara OCR uygula
+          </label>
+        </div>
+        {notice && <div className="notice">{notice}</div>}
+      </section>
+
+      <section className="card">
+        <div className="toolbar">
+          <div className="summary">
+            {items.length
+              ? `${items.length} kitap · ${waiting} bekliyor · ${ready} hazır · ${sent} Supabase'de`
+              : "Henüz kitap seçilmedi"}
+          </div>
+          <div className="actions">
+            <button className="btn ghost" disabled={busy || !items.length} onClick={() => setItems([])}>
+              Listeyi temizle
             </button>
-            <button
-              style={{ ...btn, background: "#666" }}
-              disabled={sending || parsingActive}
-              onClick={() => setItems((prev) => prev.filter((i) => i.status !== "sent"))}
-            >
-              Gönderilenleri listeden kaldır
+            <button className="btn" disabled={busy || !waiting} onClick={() => setRunning(true)}>
+              {running ? (
+                <><span className="spinner" />Çevriliyor…</>
+              ) : (
+                `▶ Başlat${waiting ? ` (${waiting})` : ""}`
+              )}
+            </button>
+            <button className="btn success" disabled={busy || !ready} onClick={sendAll}>
+              {sending ? (
+                <><span className="spinner" />Gönderiliyor…</>
+              ) : (
+                `☁ Supabase'e gönder${ready ? ` (${ready})` : ""}`
+              )}
             </button>
           </div>
+        </div>
 
-          <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 14 }}>
-            <thead>
-              <tr style={{ textAlign: "left", borderBottom: "2px solid #eee" }}>
-                <th style={{ padding: 8 }}>Dosya</th>
-                <th style={{ padding: 8 }}>Dil</th>
-                <th style={{ padding: 8 }}>Durum</th>
-                <th style={{ padding: 8 }}></th>
-              </tr>
-            </thead>
-            <tbody>
-              {items.map((it) => (
-                <tr key={it.id} style={{ borderBottom: "1px solid #f0f0f0" }}>
-                  <td style={{ padding: 8, maxWidth: 380 }}>
-                    <div style={{ fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {it.result?.book.title ?? it.file.name}
+        {items.length === 0 ? (
+          <div className="empty">Yukarıdan kitap ekle, sonra “Başlat”a bas.</div>
+        ) : (
+          <div className="list">
+            {items.map((it) => {
+              const isJson = it.file.name.toLowerCase().endsWith(".json");
+              const active = it.status === "parsing" || it.status === "sending";
+              return (
+                <div className="item" key={it.id}>
+                  <div className={`badge${isJson ? " json" : ""}`}>{isJson ? "JSON" : "PDF"}</div>
+                  <div style={{ minWidth: 0 }}>
+                    <div className="title" title={it.file.name}>{it.result?.book.title ?? it.file.name}</div>
+                    <div className="meta">
+                      <span className={`status ${it.status}`}>
+                        {active && <span className="spinner" />}
+                        {STATUS_LABEL[it.status]}
+                      </span>
+                      <span>{it.error ?? it.progress}</span>
+                      <span>· {formatSize(it.file.size)}</span>
+                      {it.inDb && it.status !== "sent" && <span className="tag">Supabase'de zaten var</span>}
                     </div>
-                    <div style={{ color: "#888", fontSize: 12 }}>{it.file.name}</div>
-                  </td>
-                  <td style={{ padding: 8 }}>
+                    {(active || it.pct > 0) && (
+                      <div className={`bar${it.pct >= 100 ? " done" : ""}`}>
+                        <div style={{ width: `${it.pct}%` }} />
+                      </div>
+                    )}
+                  </div>
+                  <div className="right">
                     <select
                       value={it.language}
-                      disabled={it.status !== "waiting" && it.status !== "ready" && it.status !== "error"}
+                      disabled={!editable(it.status)}
+                      title="Kitap dili"
                       onChange={(e) =>
                         update(it.id, {
                           language: e.target.value as LanguageCode,
@@ -255,6 +345,7 @@ export default function Home() {
                           result: undefined,
                           error: undefined,
                           progress: "",
+                          pct: 0,
                         })
                       }
                     >
@@ -262,40 +353,64 @@ export default function Home() {
                         <option key={l.code} value={l.code}>{l.label}</option>
                       ))}
                     </select>
-                  </td>
-                  <td style={{ padding: 8 }}>
-                    <span style={{ color: STATUS_COLOR[it.status], fontWeight: 600 }}>
-                      {(it.status === "parsing" || it.status === "sending") && "⏳ "}
-                      {STATUS_LABEL[it.status]}
-                    </span>
-                    <div style={{ color: "#666", fontSize: 12 }}>{it.error ?? it.progress}</div>
-                  </td>
-                  <td style={{ padding: 8, whiteSpace: "nowrap" }}>
                     {it.result && (
                       <>
-                        <button style={smallBtn} onClick={() => download(it.result!, "json")}>JSON</button>{" "}
-                        <button style={smallBtn} onClick={() => download(it.result!, "sql")}>SQL</button>{" "}
+                        <button className="btn ghost sm" onClick={() => download(it.result!, "json")}>JSON</button>
+                        <button className="btn ghost sm" onClick={() => download(it.result!, "sql")}>SQL</button>
                       </>
                     )}
-                    {it.status === "error" && (
-                      <button style={smallBtn} onClick={() => update(it.id, { status: it.result ? "ready" : "waiting", error: undefined })}>
+                    {(it.status === "error" || it.status === "skipped") && !busy && (
+                      <button
+                        className="btn ghost sm"
+                        onClick={() => update(it.id, { status: it.result ? "ready" : "waiting", error: undefined })}
+                      >
                         Tekrar dene
                       </button>
                     )}
-                    {(it.status === "waiting" || it.status === "ready" || it.status === "error") && (
-                      <button
-                        style={{ ...smallBtn, background: "#999" }}
-                        onClick={() => setItems((prev) => prev.filter((x) => x.id !== it.id))}
-                      >
-                        ✕
+                    {!busy && (
+                      <button className="remove" title="Listeden çıkar" onClick={() => remove(it.id)}>
+                        ×
                       </button>
                     )}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {confirm && (
+        <div className="modal-backdrop">
+          <div className="modal" role="dialog" aria-modal="true">
+            <h2>Bu kitap zaten Supabase'de</h2>
+            <p>
+              <b>{confirm.title}</b> daha önce eklenmiş. Değiştirmek istiyor musunuz? Eski kayıt ve sayfaları silinip
+              yenisi yazılacak.
+            </p>
+            <div className="modal-actions">
+              <button
+                className="btn ghost"
+                onClick={() => {
+                  confirm.resolve(false);
+                  setConfirm(null);
+                }}
+              >
+                Hayır, atla
+              </button>
+              <button
+                className="btn"
+                autoFocus
+                onClick={() => {
+                  confirm.resolve(true);
+                  setConfirm(null);
+                }}
+              >
+                Evet, değiştir
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </main>
   );

@@ -20,7 +20,8 @@ create table if not exists book_pages (
   unique (book_id, page_number)
 );
 
-create index if not exists books_file_name_idx on books (file_name);
+drop index if exists books_file_name_idx;
+create unique index if not exists books_file_name_key on books (file_name);
 create index if not exists book_pages_book_idx on book_pages (book_id, page_number);
 create index if not exists book_pages_fts_idx on book_pages using gin (to_tsvector('simple', content));
 
