@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { parsePdf } from "@/lib/parsePdf";
 import { toSql } from "@/lib/toSql";
 import type { BookJson } from "@/lib/types";
@@ -21,6 +21,14 @@ export default function Home() {
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
   const [password, setPassword] = useState("");
+  const [authorized, setAuthorized] = useState(true);
+
+  useEffect(() => {
+    fetch("/api/import")
+      .then((r) => r.json())
+      .then((d) => setAuthorized(!!d.authorized))
+      .catch(() => {});
+  }, []);
 
   async function handleFile(file: File) {
     setBusy(true);
@@ -35,8 +43,7 @@ export default function Home() {
       }
       const json = await parsePdf(file, (d, t) => setStatus(`Okunuyor: ${d}/${t} sayfa`));
       setResult(json);
-      download(json, "json");
-      setStatus(`Hazır: ${json.pages.length} sayfa metin çıkarıldı, JSON indirildi.`);
+      setStatus(`Hazır: ${json.pages.length} sayfa metin çıkarıldı.`);
     } catch (e: any) {
       setStatus(`Hata: ${e.message}`);
     } finally {
@@ -61,7 +68,9 @@ export default function Home() {
       body: JSON.stringify(body),
     });
     const data = await res.json();
+    if (res.status === 401) setAuthorized(false);
     if (!res.ok) throw new Error(data.error ?? res.statusText);
+    setAuthorized(true);
     return data;
   }
 
@@ -105,13 +114,15 @@ export default function Home() {
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 16 }}>
             <button style={btn} onClick={() => download(result, "json")} disabled={busy}>JSON indir</button>
             <button style={btn} onClick={() => download(result, "sql")} disabled={busy}>SQL indir</button>
-            <input
-              type="password"
-              placeholder="Yükleme şifresi (varsa)"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              style={{ padding: 8, borderRadius: 8, border: "1px solid #ccc" }}
-            />
+            {!authorized && (
+              <input
+                type="password"
+                placeholder="Yükleme şifresi"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                style={{ padding: 8, borderRadius: 8, border: "1px solid #ccc" }}
+              />
+            )}
             <button style={btn} onClick={sendToSupabase} disabled={busy}>Supabase'e gönder</button>
           </div>
 
